@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Uploaded documents and generated summaries
+uploads/
+summary.md
+
+# AI models and model cache
+models/
+*.gguf
+*.safetensors
+*.pth
+*.pt
+*.onnx
+*.h5
+.cache/
+.ollama/
+
+# React / Node.js
+node_modules/
+dist/
+build/
+.vite/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.log
+
+# Operating system
+.DS_Store
+Thumbs.db
+desktop.ini

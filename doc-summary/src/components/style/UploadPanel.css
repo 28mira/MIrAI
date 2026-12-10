@@ -1,0 +1,15 @@
+body {
+  margin: 0;
+  background: #f4f5f7;
+}
+
+#root {
+  display: block;
+  width: 100%;
+  max-width: none;
+  min-height: 100vh;
+  margin: 0;
+  padding: 0;
+  border: none;
+  text-align: left;
+} 
