@@ -7,7 +7,7 @@ import ollama
 from transformers import AutoTokenizer
 
 
-MODEL = "ornith:9b"
+MODEL = "ornith:9b-32k"
 TOKENIZER_MODEL = "ornith-ai/Ornith-1.0-9B"
 
 CONTEXT_SIZE = 8192
@@ -15,8 +15,10 @@ TOKEN_RESERVE = 256
 
 SELECT_OUTPUT_TOKENS = 512
 
-MIN_SUMMARY_OUTPUT_TOKENS = 256
-MAX_SUMMARY_OUTPUT_TOKENS = 2048
+MAX_SUMMARY_OUTPUT_TOKENS = 4096
+GROUP_OUTPUT_LIMIT = 2048
+JOIN_RESERVE = 4
+SUMMARY_MAX_PERCENT = {20: 25, 40: 45, 60: 60}
 
 DEFAULT_SUMMARY_LEVEL = 40
 
@@ -58,7 +60,7 @@ SUMMARY_LEVELS = {
 
 client = ollama.Client(
     host="http://127.0.0.1:11434",
-    timeout=600
+    timeout=3600
 )
 
 tokenizer = AutoTokenizer.from_pretrained(
@@ -126,53 +128,59 @@ azonosítókat add vissza a selected tömbben.
 
 
 SUMMARY_PROMPT = """
-Készíts pontos, informatív, jól strukturált, magyar nyelvű
+Készíts pontos, tömör, jól strukturált, magyar nyelvű
 összefoglalót a megadott forrásanyag alapján.
 
 Tartalmi követelmények:
-- Őrizd meg a lényeges tényeket, szakmai megállapításokat,
-  számadatokat, dátumokat, döntéseket és felelősségi köröket.
-- Ne hagyd ki a fontos követelményeket, feltételeket,
-  kötelezettségeket, kivételeket és kockázatokat.
-- A számadatokat pontos mértékegységükkel és jelentésükkel
-  együtt közöld.
+- A megadott terjedelmen belül a legfontosabb
+  információkat részesítsd előnyben.
+- Őrizd meg a lényeges tényeket, számadatokat,
+  dátumokat, döntéseket és követelményeket.
+- A kötelező előírásokat, döntési feltételeket, felelősségi
+  köröket és kockázatokat helyezd a háttérinformációk elé.
+- Őrizd meg a számok mértékegységét és időbeli vonatkozását.
+- A megtartott információk jelentését ne változtasd meg.
 - Különítsd el a tényleges eredményeket a célértékektől,
-  a korábbi adatokat az aktuálisaktól, a terveket a
-  végrehajtott intézkedésektől.
+  a korábbi adatokat az aktuálisaktól.
 - A feltételes döntéseket ne kezeld véglegesként.
 - Ne adj hozzá új tényeket vagy következtetéseket.
-- Ne általánosíts részleges eredményeket.
-- Készíts valódi összefoglalót, ne a forrás átfogalmazását.
-- A terjedelmet igazítsd a megadott részletességi szinthez.
-- A kapcsolódó információkat tömörítsd és vond össze.
+- Részleges forrás alapján ne állítsd, hogy a teljes
+  dokumentumból hiányzik egy információ.
+
+Tömörítési követelmények:
+- Tartsd be a megadott célzott terjedelmet.
+- Ne készíts bekezdésenkénti átfogalmazást.
+- Az összetartozó információkat tömörítsd és vond össze.
+- Ugyanazt az információt csak egyszer közöld.
+- A kevésbé lényeges részleteket hagyd el.
+- Kerüld a szükségtelen magyarázatokat.
+- Ne ismételd meg a táblázatok és felsorolások
+  tartalmát folyószövegben.
+- Ne hozz létre minden bekezdéshez külön fejezetet.
 
 Táblázatok kezelése:
-- Az adatokat a sor- és oszlopfejlécek, valamint
-  a kapcsolódó megjegyzések alapján értelmezd.
+- Az adatokat a sor- és oszlopfejlécek alapján értelmezd.
 - Ne keverd össze a mért, tervezett és célértékeket.
 - Az egymás mellett szereplő értékeket ne értelmezd
   automatikusan időbeli változásként.
-- A táblázatok tartalmát ne ismételd meg szükségtelenül
-  folyószövegben.
 
 Több dokumentum kezelése:
 - Az azonos témához tartozó információkat vond össze.
 - A különálló témákat egyértelműen különítsd el.
 - Vedd figyelembe a döntések időpontját és érvényességét.
 - A feloldhatatlan ellentmondásokat jelezd.
-- Kerüld a tartalmi ismétlődéseket.
 
 Formai követelmények:
 - Markdown formátumban válaszolj.
-- A fejezetcímekhez ##, az alfejezetekhez ### jelölést
-  használj. Ne használj elsőszintű főcímet (#).
-- A fejezeteket a tartalom alapján határozd meg.
+- A fejezetcímekhez ##, az alfejezetekhez ###
+  jelölést használj.
+- Ne használj elsőszintű főcímet (#).
 - Ne számozd a fejezetcímeket.
-- Használj összefüggő, természetes nyelvű bekezdéseket.
+- Kevés, jól elkülöníthető tematikus fejezetet hozz létre.
+- Használj tömör, természetes magyar nyelvű bekezdéseket.
 - Felsorolásokat és táblázatokat indokolt esetben használj.
 - A fontos információkat félkövérrel emeld ki.
 - Ne hozz létre üres fejezeteket.
-- Ne másold le a teljes forrásszöveget.
 - Ne jelenítsd meg a bekezdésazonosítókat.
 - Ne készíts külön forrásjegyzéket.
 
@@ -247,54 +255,59 @@ def build_select_prompt(summary_level):
     )
 
 
-def build_summary_prompt(
-    summary_level,
-    target_tokens
-):
-
+def build_summary_prompt(summary_level, target_tokens, retry=False):
     config = SUMMARY_LEVELS[summary_level]
-
+    # A cél rövidebb a technikai felső határnál.
+    desired = max(1, target_tokens * (80 if retry else 100) // 100)
+    styles = {
+        20: "Csak a döntéshez vagy megértéshez nélkülözhetetlen tényeket közöld. "
+            "Legfeljebb 4 rövid tematikus egység; mellőzd a részletes bontásokat és példákat.",
+        40: "A fő témákat néhány tömör fejezetben mutasd be. "
+            "Csak a fontos feltételeket és részleteket tartsd meg.",
+        60: "A fontos szakmai részleteket is mutasd be, de ne ismételd meg a forrást."
+    }
+    extra = (
+        "\n- Az előírt keretbe csak lényegesen rövidebb szöveg fér. "
+        "Használj rövid mondatokat, hagyd el a másodlagos adatokat."
+        if retry else ""
+    )
     return (
         f"{SUMMARY_PROMPT}\n\n"
-        f"Terjedelmi követelmények:\n"
-        f"- Részletesség: {summary_level}% "
-        f"({config['name']}).\n"
-        f"- A célzott terjedelem körülbelül "
-        f"{target_tokens} token.\n"
-        f"- {config['description']}\n"
-        f"- A megadott terjedelemhez igazodva "
-        f"tömörítsd az információkat.\n"
-        f"- Ne ismételd meg ugyanazt az információt.\n"
-        f"- Az összefoglaló legyen befejezett, "
-        f"ne hagyj félbe mondatokat."
+        f"Részletesség: {summary_level}% ({config['name']}).\n"
+        f"Célzott hossz: körülbelül {desired} token.\n"
+        "A cél közelében maradj, és a teljes megadott forrásrész fő témáit fedd le.\n"
+        f"{config['description']}\n{styles[summary_level]}\n"
+        "A terjedelemhez igazodva a fontos tényekből válogass, "
+        "ne próbálj minden bekezdést összefoglalni. "
+        "A kiválasztott tényeket pontosan közöld, és fejezd be a szöveget."
+        f"{extra}"
     )
 
 
 # Dinamikus kimeneti tokenkeret
 
 def calculate_output_limit(target_tokens):
-
-    # A célértékhez 20% mozgásteret adunk,
-    # hogy ne szakadjon félbe az összefoglaló.
-
-    output_limit = max(
-        MIN_SUMMARY_OUTPUT_TOKENS,
-        int(target_tokens * 1.20) + 32
-    )
-
-    return min(
-        output_limit,
-        MAX_SUMMARY_OUTPUT_TOKENS
-    )
+    if target_tokens < 1:
+        raise ValueError("Nincs elegendő kimeneti tokenkeret.")
+    return min(target_tokens + max(128, target_tokens // 4), MAX_SUMMARY_OUTPUT_TOKENS)
 
 
 # Modell meghívása
+
+class OutputLimitError(RuntimeError):
+    pass
+
+
+class EmptySummaryError(RuntimeError):
+    pass
+
 
 def call_model(
     prompt,
     text,
     max_tokens,
-    schema=None
+    schema=None,
+    allow_partial=False
 ):
 
     if not fits_context(
@@ -376,15 +389,15 @@ def call_model(
     )
 
 
-    if response.done_reason == "length":
+    if response.done_reason == "length" and not allow_partial:
 
-        raise RuntimeError(
+        raise OutputLimitError(
             "A modell elérte a kimeneti tokenlimitet."
         )
 
     if not result:
 
-        raise RuntimeError(
+        raise EmptySummaryError(
             "A modell üres választ adott."
         )
 
@@ -392,6 +405,8 @@ def call_model(
 
         return json.loads(result)
 
+    if allow_partial:
+        return result, response.done_reason == "length"
     return result
 
 
@@ -620,71 +635,34 @@ def format_paragraph(paragraph):
 
 # Túl hosszú bekezdések felosztása
 
-def prepare_paragraphs(
-    paragraphs,
-    select_prompt,
-    summary_prompt
-):
-
+def prepare_paragraphs(paragraphs, select_prompt, summary_prompt):
     prepared = []
-
-    next_id = 1
-
-
     for paragraph in paragraphs:
-
-        item = paragraph.copy()
-
-        item["id"] = next_id
-
-        formatted = format_paragraph(item)
-
-
-        if (
-            fits_context(
-                select_prompt,
-                formatted,
-                SELECT_OUTPUT_TOKENS
-            )
-            and fits_context(
-                summary_prompt,
-                formatted,
-                MAX_SUMMARY_OUTPUT_TOKENS
-            )
-        ):
-
-            prepared.append(item)
-
-            next_id += 1
-
-            continue
-
-
-        prefix = (
-            f"[{next_id}] "
-            f"[D{paragraph['source']}]\n"
-        )
-
-
-        parts = split_text(
-            paragraph["text"],
-            f"{summary_prompt}\n{prefix}",
-            MAX_SUMMARY_OUTPUT_TOKENS
-        )
-
-
-        for part in parts:
-
-            item = paragraph.copy()
-
-            item["id"] = next_id
-            item["text"] = part
-
-            prepared.append(item)
-
-            next_id += 1
-
-
+        pending = [paragraph["text"]]
+        while pending:
+            part = pending.pop(0)
+            item = dict(paragraph, id=len(prepared) + 1, text=part)
+            formatted = format_paragraph(item)
+            if (fits_context(select_prompt, formatted, SELECT_OUTPUT_TOKENS)
+                    and fits_context(summary_prompt, formatted, GROUP_OUTPUT_LIMIT)):
+                prepared.append(item)
+                continue
+            # Csak a bemeneti kontextus miatt szeletelünk.
+            # A tényleges azonosító helyét is fenntartjuk.
+            prefix = f"[{item['id']}] [D{item['source']}]\n"
+            parts = split_text(part, summary_prompt + "\n" + prefix, GROUP_OUTPUT_LIMIT)
+            if len(parts) == 1:
+                parts = split_text(part, select_prompt + "\n" + prefix, SELECT_OUTPUT_TOKENS)
+            if len(parts) == 1:
+                # Ritka határeset: a prompt és a forrás határán eltérő tokenizálás.
+                if len(part) < 2:
+                    raise RuntimeError("A bekezdés nem fér el a kontextusban.")
+                middle = len(part) // 2
+                cut = part.rfind(" ", 1, middle + 1)
+                if cut < 1:
+                    cut = middle
+                parts = [part[:cut].strip(), part[cut:].strip()]
+            pending = [p for p in parts if p] + pending
     return prepared
 
 
@@ -789,7 +767,7 @@ def select_paragraphs(
         )
 
 
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, EmptySummaryError):
 
         return group
 
@@ -893,207 +871,149 @@ def deduplicate_paragraphs(paragraphs):
 
 # Csoportok közötti tokenkeret elosztása
 
-def allocate_target_tokens(
-    groups,
-    total_target_tokens
-):
-
-    group_sizes = [
-
-        sum(
-            count_tokens(paragraph["text"])
-            for paragraph in group
-        )
-
-        for group in groups
-
-    ]
-
-    total_group_tokens = sum(group_sizes)
-
-    if total_group_tokens == 0:
-
-        raise ValueError(
-            "Nincs összefoglalható szöveg."
-        )
-
-
-    # Arányos célérték az egyes csoportok
-    # információmennyisége alapján.
-
-    exact_targets = [
-
-        total_target_tokens
-        * group_size
-        / total_group_tokens
-
-        for group_size in group_sizes
-
-    ]
-
-    targets = [
-        int(value)
-        for value in exact_targets
-    ]
-
-    remainder = total_target_tokens - sum(targets)
-
-    order = sorted(
-
-        range(len(groups)),
-
-        key=lambda index: (
-            exact_targets[index] - targets[index]
-        ),
-
-        reverse=True
-
-    )
-
-    for index in order[:remainder]:
-
-        targets[index] += 1
-
-
+def allocate_target_tokens(groups, total_target_tokens):
+    if not groups:
+        return []
+    sizes = [sum(count_tokens(p["text"]) for p in group) for group in groups]
+    total = sum(sizes)
+    if not total:
+        return [0] * len(groups)
+    budget = max(0, total_target_tokens - JOIN_RESERVE * (len(groups) - 1))
+    if budget == 0:
+        budget = total_target_tokens
+    targets = [budget * size // total for size in sizes]
+    order = sorted(range(len(groups)), key=lambda i: budget * sizes[i] % total,
+                   reverse=True)
+    for i in order[:budget - sum(targets)]:
+        targets[i] += 1
     return targets
 
 
-# Összefoglalás
+# Befejezett szövegrészek megőrzése, újabb AI-hívás nélkül.
 
-def generate_summary(
-    source_text,
-    summary_level,
-    target_tokens
-):
-
-    target_tokens = max(1, target_tokens)
-
-    prompt = build_summary_prompt(
-        summary_level,
-        target_tokens
-    )
-
-    output_limit = calculate_output_limit(
-        target_tokens
-    )
-
-    print(
-        f"Célzott terjedelem: {target_tokens} token | "
-        f"Kimeneti limit: {output_limit} token",
-        flush=True
-    )
-
-    return call_model(
-        prompt,
-        source_text,
-        output_limit
-    )
+def complete_sentences(text):
+    # Konzervatív mondathatárok; a számok és rövidítések közepén nem vágunk.
+    pattern = r"(?<!\d)[.!?](?:[»”'\"]?)(?=\s|$)"
+    # Az évszámot vagy számozott dátumot lezáró pont nem önálló mondathatár.
+    start = 0
+    for match in re.finditer(pattern, text):
+        part = text[start:match.end()].strip()
+        if re.search(r'\b(?:kb|pl|stb|ill|dr|ún|vö|ld)\.$', part, re.I):
+            continue
+        if part:
+            yield part
+            start = match.end()
 
 
-def summarize_group(
-    group,
-    summary_level,
-    target_tokens
-):
-
-    source_text = "\n\n".join(
-        format_paragraph(paragraph)
-        for paragraph in group
-    )
-
-
-    try:
-
-        return generate_summary(
-            source_text,
-            summary_level,
-            target_tokens
-        )
-
-
-    except RuntimeError as error:
-
-        if (
-            "kimeneti tokenlimitet" not in str(error)
-            and "bemenete túl nagy" not in str(error)
-        ):
-
-            raise
-
-
-        # Ha a modell nem tudja egyben befejezni
-        # az összefoglalást, két kisebb csoportra bontjuk.
-
-        if len(group) > 1:
-
-            middle = len(group) // 2
-
-            subgroups = [
-                group[:middle],
-                group[middle:]
-            ]
-
-            subtargets = allocate_target_tokens(
-                subgroups,
-                target_tokens
-            )
-
-
-            left_summary = summarize_group(
-                subgroups[0],
-                summary_level,
-                subtargets[0]
-            )
+def fit_complete_summary(text, budget, truncated=False):
+    if budget < 1:
+        return ""
+    text = format_summary(text)
+    if not truncated and count_tokens(text) <= budget:
+        return text
+    blocks = re.split(r"\n\s*\n", text)
+    accepted = []
+    heading = ""
+    def append_if_fits(part):
+        nonlocal heading
+        candidate = "\n\n".join(accepted + ([heading] if heading else []) + [part])
+        if count_tokens(candidate) <= budget:
+            if heading:
+                accepted.append(heading)
+                heading = ""
+            accepted.append(part)
+            return True
+        return False
+    for i, block in enumerate(blocks):
+        block = block.strip()
+        if not block:
+            continue
+        # A cím önmagában nem kerülhet a kimenetbe.
+        lines = block.splitlines()
+        while lines and re.match(r"^#{1,6}\s+", lines[0]):
+            heading = lines.pop(0)
+        block = "\n".join(lines).strip()
+        if not block:
+            continue
+        incomplete = truncated and i == len(blocks) - 1
+        is_table = any(line.strip().startswith("|") for line in lines)
+        if not incomplete and append_if_fits(block):
+            continue
+        # Táblázatot és kódblokkot csak egészben tartunk meg.
+        if is_table or "```" in block or any(
+                re.match(r"^\s*(?:[-*+] |\d+[.)] |>)", line) for line in lines):
+            continue
+        # A félbeszakadt bekezdésből összefüggő, lezárt mondatok maradnak.
+        # Nem ugrunk át mondatokat a bekezdés belsejében.
+        prefix = ""
+        best = ""
+        for sentence in complete_sentences(block):
+            prefix = (prefix + " " + sentence).strip()
+            joined = "\n\n".join(accepted + ([heading] if heading else []) + [prefix])
+            if count_tokens(joined) > budget:
+                break
+            if prefix.count("**") % 2 == 0 and prefix.count("`") % 2 == 0:
+                best = prefix
+        if best:
+            append_if_fits(best)
+    return "\n\n".join(accepted)
 
 
-            right_summary = summarize_group(
-                subgroups[1],
-                summary_level,
-                subtargets[1]
-            )
+def source_fallback(source_text, budget):
+    # Nem generál új állítást. Ha nincs használható modellválasz,
+    # a forrásból emel át befejezett mondatokat.
+    clean = re.sub(r"(?m)^\[\d+\] \[D\d+\]\s*$", "", source_text)
+    clean = re.sub(r"(?m)^\[D\d+\][^\n]*\n?", "", clean).strip()
+    result = fit_complete_summary(clean, budget, truncated=True)
+    if result:
+        return result
+    # Nagyon kicsi keretben nem mindig fér el teljes mondat.
+    # Ilyenkor egyértelműen jelölt forrásrészletet adunk, nem kitalált állítást.
+    words = clean.split()
+    prefix = "Forrásrészlet: "
+    best = ""
+    for word in words:
+        candidate = (best + " " + word).strip()
+        if count_tokens(prefix + candidate + " …") > budget:
+            break
+        best = candidate
+    return prefix + best + " …" if best else ""
 
 
-            return "\n\n".join([
-                left_summary,
-                right_summary
-            ])
+def generate_summary(source_text, summary_level, target_tokens, max_result_tokens=None, notes=None):
+    budget = max_result_tokens if max_result_tokens is not None else target_tokens
+    if budget < 1:
+        return ""
+    target_tokens = max(1, min(target_tokens, budget))
+    # A technikai keret különbözik a visszaadható terjedelemtől.
+    for retry in (False, True):
+        prompt = build_summary_prompt(summary_level, target_tokens, retry=retry)
+        available = CONTEXT_SIZE - count_message_tokens(prompt, source_text) - TOKEN_RESERVE
+        limit = min(calculate_output_limit(budget), available)
+        if limit < 1:
+            break
+        print(f"Cél: {target_tokens} token | Visszaadható: {budget} | "
+              f"Generálási limit: {limit} | Próbálkozás: {2 if retry else 1}/2", flush=True)
+        try:
+            raw, truncated = call_model(prompt, source_text, limit, allow_partial=True)
+        except EmptySummaryError:
+            continue
+        result = fit_complete_summary(raw, budget, truncated)
+        if result:
+            if truncated or count_tokens(raw) > budget:
+                print("Terjedelmi tartalékkezelés: a befejezett részek megőrzése.", flush=True)
+                if notes is not None:
+                    notes.add("trimmed")
+            return result
+    print("Nem volt használható modellválasz: forrásalapú tartalék összefoglaló.", flush=True)
+    if notes is not None:
+        notes.add("fallback")
+    return source_fallback(source_text, budget)
 
 
-        # Ha már csak egy bekezdés maradt,
-        # nagyobb kimeneti mozgástérrel próbálkozunk.
-
-        prompt = build_summary_prompt(
-            summary_level,
-            target_tokens
-        )
-
-        available_output = (
-            CONTEXT_SIZE
-            - count_message_tokens(
-                prompt,
-                source_text
-            )
-            - TOKEN_RESERVE
-        )
-
-        retry_output_limit = min(
-            MAX_SUMMARY_OUTPUT_TOKENS,
-            available_output
-        )
-
-
-        if retry_output_limit <= calculate_output_limit(
-            target_tokens
-        ):
-
-            raise
-
-
-        return call_model(
-            prompt,
-            source_text,
-            retry_output_limit
-        )
+def summarize_group(group, summary_level, target_tokens, max_result_tokens=None, notes=None):
+    source_text = "\n\n".join(format_paragraph(p) for p in group)
+    return generate_summary(source_text, summary_level, target_tokens, max_result_tokens, notes)
 
 
 # Markdown-formázás
@@ -1116,387 +1036,107 @@ def format_summary(summary):
 
 # Teljes dokumentumfeldolgozás
 
-def summarize_documents(
-    documents,
-    summary_level=DEFAULT_SUMMARY_LEVEL
-):
-
+def summarize_documents(documents, summary_level=DEFAULT_SUMMARY_LEVEL):
     start_time = time.perf_counter()
-
-
+    notes = set()
     if summary_level not in SUMMARY_LEVELS:
-
-        raise ValueError(
-            "A részletesség csak 20, 40 vagy 60 lehet."
-        )
-
-
-    config = SUMMARY_LEVELS[summary_level]
-
-
-    documents = [
-        doc for doc in documents
-        if doc.get("text", "").strip()
-    ]
-
-
+        raise ValueError("A részletesség csak 20, 40 vagy 60 lehet.")
+    documents = [doc for doc in documents if doc.get("text", "").strip()]
     if not documents:
+        raise ValueError("Nincs összefoglalható dokumentum.")
 
-        raise ValueError(
-            "Nincs összefoglalható dokumentum."
-        )
-
-
-    source_blocks = [
-
+    full_text = "\n\n".join(
         f"[D{index}] {doc['name']}\n\n{doc['text']}"
-
-        for index, doc in enumerate(
-            documents,
-            1
-        )
-
-    ]
-
-    full_text = "\n\n".join(source_blocks)
-
-
-    # Az eredeti dokumentumok teljes tokenmennyisége.
-
-    input_tokens = sum(
-        count_tokens(doc["text"])
-        for doc in documents
+        for index, doc in enumerate(documents, 1)
     )
-
-
-    # A teljes összefoglaló célzott terjedelme.
-
-    total_target_tokens = max(
-        1,
-        int(
-            input_tokens * config["ratio"]
-        )
-    )
-
-
-    print(
-        f"\nDokumentumok száma: {len(documents)}",
-        flush=True
-    )
-
-    print(
-        f"Részletesség: {config['name']} "
-        f"({summary_level}%)",
-        flush=True
-    )
-
-    print(
-        f"Eredeti terjedelem: {input_tokens} token",
-        flush=True
-    )
-
-    print(
-        f"Célzott összefoglaló: "
-        f"{total_target_tokens} token",
-        flush=True
-    )
-
-
-    select_prompt = build_select_prompt(
-        summary_level
-    )
-
-    summary_prompt = build_summary_prompt(
-        summary_level,
-        total_target_tokens
-    )
-
-
-    summary = None
-
-
-    # Közvetlen összefoglalás, ha az eredeti forrás
-    # és a célzott kimenet együtt elfér.
-
-    direct_output_limit = calculate_output_limit(
-        total_target_tokens
-    )
-
-
-    if (
-        total_target_tokens <= MAX_SUMMARY_OUTPUT_TOKENS
-        and fits_context(
-            summary_prompt,
-            full_text,
-            direct_output_limit
-        )
-    ):
-
-        print(
-            "Közvetlen összefoglalás.",
-            flush=True
-        )
-
-
-        try:
-
-            summary = generate_summary(
-                full_text,
-                summary_level,
-                total_target_tokens
-            )
-
-
-        except RuntimeError as error:
-
-            if "kimeneti tokenlimitet" not in str(error):
-
-                raise
-
-
-    # Nagyobb dokumentumok feldolgozása
-
-    if summary is None:
-
-        paragraphs = create_paragraphs(
-            documents
-        )
-
-
-        paragraphs = prepare_paragraphs(
-            paragraphs,
-            select_prompt,
-            summary_prompt
-        )
-
-
-        selection_groups = group_paragraphs(
-            paragraphs,
-            select_prompt,
-            SELECT_OUTPUT_TOKENS
-        )
-
-
-        print(
-            f"Bekezdések száma: {len(paragraphs)} | "
-            f"Kiválasztási csoportok: "
-            f"{len(selection_groups)}",
-            flush=True
-        )
-
-
-        selected_paragraphs = []
-
-
-        for index, group in enumerate(
-            selection_groups,
-            1
-        ):
-
-            print(
-                f"Bekezdések kiválasztása: "
-                f"{index}/{len(selection_groups)}",
-                flush=True
-            )
-
-
-            selected_paragraphs.extend(
-                select_paragraphs(
-                    group,
-                    select_prompt
-                )
-            )
-
-
-        selected_paragraphs = deduplicate_paragraphs(
-            selected_paragraphs
-        )
-
-
-        selected_tokens = sum(
-            count_tokens(paragraph["text"])
-            for paragraph in selected_paragraphs
-        )
-
-
-        # A kiválasztott szöveg nem lehet alapja
-        # indokolatlanul hosszabb összefoglalónak.
-
-        effective_target_tokens = min(
-            total_target_tokens,
-            selected_tokens
-        )
-
-
-        effective_ratio = (
-            effective_target_tokens
-            / max(selected_tokens, 1)
-        )
-
-
-        # Egy csoport célzott kimenete lehetőleg
-        # a maximális tokenkereten belül maradjon.
-
-        group_target_limit = int(
-            (MAX_SUMMARY_OUTPUT_TOKENS - 32) / 1.20
-        )
-
-        max_group_source_tokens = max(
-
-            1,
-
-            int(
-                group_target_limit
-                / max(effective_ratio, 0.01)
-            )
-
-        )
-
-
-        summary_groups = group_paragraphs(
-
-            selected_paragraphs,
-
-            summary_prompt,
-
-            MAX_SUMMARY_OUTPUT_TOKENS,
-
-            max_source_tokens=max_group_source_tokens
-
-        )
-
-
-        group_targets = allocate_target_tokens(
-
-            summary_groups,
-
-            effective_target_tokens
-
-        )
-
-
-        print(
-            f"Kiválasztott szöveg: "
-            f"{selected_tokens} token | "
-            f"Összefoglalási csoportok: "
-            f"{len(summary_groups)}",
-            flush=True
-        )
-
-
+    input_tokens = sum(count_tokens(doc["text"]) for doc in documents)
+    total_target_tokens = max(1, input_tokens * summary_level // 100)
+    max_total_tokens = max(1, input_tokens * SUMMARY_MAX_PERCENT[summary_level] // 100)
+    print(f"Dokumentumok száma: {len(documents)} | Részletesség: {summary_level}%", flush=True)
+    print(f"Eredeti terjedelem: {input_tokens} token | "
+          f"Globális cél: {total_target_tokens} | Felső határ: {max_total_tokens} token", flush=True)
+
+    # A hosszabb újrapróbálkozási prompttal is ellenőrizzük a kontextust.
+    direct_prompt = build_summary_prompt(summary_level, total_target_tokens, retry=True)
+    if (total_target_tokens <= MAX_SUMMARY_OUTPUT_TOKENS
+            and fits_context(direct_prompt, full_text, calculate_output_limit(max_total_tokens))):
+        print("Közvetlen összefoglalás.", flush=True)
+        summary = generate_summary(full_text, summary_level, total_target_tokens, max_total_tokens, notes)
+    else:
+        select_prompt = build_select_prompt(summary_level)
+        planning_prompt = build_summary_prompt(summary_level, GROUP_OUTPUT_LIMIT, retry=True)
+        paragraphs = prepare_paragraphs(create_paragraphs(documents), select_prompt, planning_prompt)
+        selection_groups = group_paragraphs(paragraphs, select_prompt, SELECT_OUTPUT_TOKENS)
+        selected = []
+        for index, group in enumerate(selection_groups, 1):
+            print(f"Bekezdések kiválasztása: {index}/{len(selection_groups)}", flush=True)
+            selected.extend(select_paragraphs(group, select_prompt))
+        selected = deduplicate_paragraphs(selected)
+        selected_tokens = sum(count_tokens(p["text"]) for p in selected)
+        effective_budget = min(total_target_tokens, selected_tokens)
+        # A csoportok méretét a kontextus és az arányos kimeneti keret szabja meg.
+        ratio = effective_budget / max(1, selected_tokens)
+        max_group_source_tokens = max(1, int(GROUP_OUTPUT_LIMIT / max(ratio, 0.000001)))
+        groups = group_paragraphs(selected, planning_prompt, GROUP_OUTPUT_LIMIT,
+                                  max_source_tokens=max_group_source_tokens)
+        targets = allocate_target_tokens(groups, effective_budget)
+        caps = allocate_target_tokens(groups, min(max_total_tokens, selected_tokens))
+        print(f"Kiválasztott szöveg: {selected_tokens} token | "
+              f"Összefoglalási csoportok: {len(groups)}", flush=True)
         summaries = []
-
-
-        for index, group in enumerate(
-            summary_groups
-        ):
-
-            target_tokens = group_targets[index]
-
-
-            print(
-                f"\nÖsszefoglalás: "
-                f"{index + 1}/{len(summary_groups)}",
-                flush=True
-            )
-
-
-            result = summarize_group(
-                group,
-                summary_level,
-                target_tokens
-            )
-
-
-            summaries.append(
-                format_summary(result)
-            )
-
-
+        for index, (group, target, cap) in enumerate(zip(groups, targets, caps), 1):
+            if cap < 1:
+                print(f"Összefoglalási csoport {index}: nincs kiosztható keret.", flush=True)
+                notes.add("skipped")
+                continue
+            print(f"Összefoglalás: {index}/{len(groups)} | Cél: {target} | Határ: {cap}", flush=True)
+            result = summarize_group(group, summary_level, max(1, target), cap, notes)
+            if result:
+                summaries.append(result)
+            else:
+                notes.add("skipped")
         summary = "\n\n".join(summaries)
 
-
-    # Elkészült összefoglaló formázása
-
     summary = format_summary(summary)
-
-
-    # Az összefoglalás terjedelmének mérése
-
     output_tokens = count_tokens(summary)
-
-
-    actual_ratio = (
-        output_tokens / max(input_tokens, 1)
-    ) * 100
-
-
-    compression = 100 - actual_ratio
-
-
-    print(
-        "\nÖsszefoglalás eredménye:",
-        flush=True
-    )
-
-    print(
-        f"Eredeti szöveg: {input_tokens} token",
-        flush=True
-    )
-
-    print(
-        f"Célzott terjedelem: "
-        f"{total_target_tokens} token "
-        f"({summary_level}%)",
-        flush=True
-    )
-
-    print(
-        f"Tényleges terjedelem: "
-        f"{output_tokens} token "
-        f"({actual_ratio:.2f}%)",
-        flush=True
-    )
-
-    print(
-        f"Tömörítés: {compression:.2f}%",
-        flush=True
-    )
-
-
-    # Forrásdokumentumok hozzáadása
-
-    source_list = "\n".join(
-
-        f"- [D{index}] {doc['name']}"
-
-        for index, doc in enumerate(
-            documents,
-            1
-        )
-
-    )
-
-
-    total_time = time.perf_counter() - start_time
-
-
-    print(
-        f"\nTeljes feldolgozási idő: "
-        f"{total_time:.2f} másodperc "
-        f"({total_time / 60:.2f} perc)",
-        flush=True
-    )
-
-
-    return "\n\n".join([
-
-        "# Összefoglaló",
-
-        summary,
-
-        "## Forrásdokumentumok",
-
-        source_list
-
-    ])
+    # A pontos összefűzött tokenszám eltérhet a részek összegétől.
+    if output_tokens > max_total_tokens:
+        print("Globális keretigazítás befejezett szövegrészekkel.", flush=True)
+        summary = fit_complete_summary(summary, max_total_tokens)
+        notes.add("trimmed")
+    if not summary:
+        summary = source_fallback(full_text, max_total_tokens)
+        notes.add("fallback")
+    if not summary:
+        # Rendkívül rövid bemenetnél az értelmes válasz fontosabb 1-2 tokenes keretnél.
+        first_line = documents[0]["text"].strip().splitlines()[0]
+        # Szélső eset: a keret még egy érdemi mondathoz sem elegendő.
+        # Jelölt, szóhatáron rövidített részlet; a tömörítési arány itt eltérhet.
+        excerpt = first_line if len(first_line) <= 240 else first_line[:240].rsplit(" ", 1)[0] + " …"
+        summary = "Forrásrészlet: " + excerpt
+        notes.add("tiny")
+        print("Nem képezhető értelmes részlet a keretben: jelölt forrásrészlet.", flush=True)
+    output_tokens = count_tokens(summary)
+    actual_ratio = 100 * output_tokens / max(1, input_tokens)
+    print("\nÖsszefoglalás eredménye:", flush=True)
+    print(f"Eredeti szöveg: {input_tokens} token", flush=True)
+    print(f"Célzott terjedelem: {total_target_tokens} token ({summary_level}%)", flush=True)
+    print(f"Tényleges terjedelem: {output_tokens} token ({actual_ratio:.2f}%)", flush=True)
+    print(f"Tömörítés: {100 - actual_ratio:.2f}%", flush=True)
+    source_list = "\n".join(f"- [D{i}] {doc['name']}" for i, doc in enumerate(documents, 1))
+    elapsed = time.perf_counter() - start_time
+    print(f"Teljes feldolgozási idő: {elapsed:.2f} mp ({elapsed/60:.2f} perc)", flush=True)
+    sections = ["# Összefoglaló", summary, "## Forrásdokumentumok", source_list]
+    # Csak tényleges tartalékkezelés esetén jelenik meg; nem AI által generált szöveg.
+    warnings = []
+    if "trimmed" in notes:
+        warnings.append("A terjedelmi korlát miatt egyes generált részek kimaradtak.")
+    if "fallback" in notes:
+        warnings.append("A feldolgozás egyes részeihez közvetlen forrásrészleteket használt a rendszer.")
+    if "skipped" in notes:
+        warnings.append("A szűk tokenkeret miatt nem minden feldolgozási csoportból készült összefoglaló.")
+    if "tiny" in notes:
+        warnings.append("A választott keretben nem fért el értelmes részlet, ezért a terjedelem eltérhet a célértéktől.")
+    if warnings:
+        sections.append("*Megjegyzés: " + " ".join(warnings) + "*")
+    return "\n\n".join(sections)
